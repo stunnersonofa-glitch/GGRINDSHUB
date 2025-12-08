@@ -1,4 +1,230 @@
-<!doctype html>
+// pages/api/mpesa/callback.js
+import prisma from '../../lib/prisma'; // your prisma client (adjust path)
+import { parseMpesaCallback, isValidMpesaCallback } from '../../lib/mpesa';
+
+export default async function handler(req, res) {
+  if (req.method !== 'POST') {
+    res.setHeader('Allow', 'POST');
+    return res.status(405).json({ error: 'Method Not Allowed' });
+  }
+
+  const body = req.body; // Next.js parses JSON automatically
+  try {
+    const callback = parseMpesaCallback(body);
+
+    // Basic authenticity / sanity checks
+    if (!isValidMpesaCallback(callback)) {
+      console.warn('Invalid M-Pesa callback payload', callback);
+      return res.status(400).json({ error: 'Invalid callback payload' });
+    }
+
+    const result = await processMpesaCallback(callback);
+    return res.status(200).json({ success: true, result });
+  } catch (err) {
+    console.error('mpesa callback handler error', err);
+    // Daraja expects a quick 200 OK; but return 500 for debugging during dev
+    return res.status(500).json({ error: 'Internal Server Error' });
+  }
+}
+
+/**
+ * Process the parsed callback object.
+ * Exported for tests.
+ * callback shape (example):
+ * {
+ *   CheckoutRequestID: 'ws_CO_####',
+ *   MerchantRequestID: '12345',
+ *   ResultCode: 0, // 0 success
+ *   ResultDesc: 'The service request is processed successfully.',
+ *   Amount: 1000,
+ *   MpesaReceiptNumber: 'ABCDEFG123',
+ *   PhoneNumber: '2547xxxxxxx',
+ *   AccountReference: 'orderId-xxxx'
+ * }
+ */
+export async function processMpesaCallback(callback) {
+  const {
+    CheckoutRequestID,
+    MerchantRequestID,
+    ResultCode,
+    ResultDesc,
+    Amount,
+    MpesaReceiptNumber,
+    PhoneNumber,
+    AccountReference
+  } = callback;
+
+  // Use AccountReference to find the order - ensure your initiate stored this value
+  const orderId = String(AccountReference);
+
+  // Transactionally update MpesaCheckout and Order
+  return await prisma.$transaction(async (tx) => {
+    // find checkout record by orderId or CheckoutRequestID
+    const checkout = await tx.mpesaCheckout.findFirst({
+      where: {
+        OR: [
+          { orderId },
+          { checkoutId: CheckoutRequestID },
+          { checkoutId: MerchantRequestID }
+        ]
+      }
+    });
+
+    if (!checkout) {
+      // unknown checkout - create a record for audit and return
+      const audit = await tx.mpesaCheckout.create({
+        data: {
+          orderId: orderId ?? null,
+          checkoutId: CheckoutRequestID ?? MerchantRequestID ?? null,
+          phone: PhoneNumber ?? null,
+          amount: Amount ?? null,
+          status: ResultCode === 0 ? 'SUCCESS' : 'FAILED'
+        }
+      });
+      // Log and return
+      return { note: 'Checkout not found - created audit record', audit };
+    }
+
+    // Idempotency: if checkout is already SUCCESS, ignore
+    if (checkout.status === 'SUCCESS') {
+      return { note: 'Already processed as SUCCESS', checkoutId: checkout.id };
+    }
+
+    // Basic reconciliation checks
+    // Check phone and amount match (you can be strict or lenient)
+    if (checkout.amount && Amount && Math.round(checkout.amount) !== Math.round(Amount)) {
+      // amount mismatch - flag as FAILED and store reconciliation note
+      const updated = await tx.mpesaCheckout.update({
+        where: { id: checkout.id },
+        data: {
+          status: 'FAILED',
+          checkoutId: CheckoutRequestID ?? checkout.checkoutId,
+          updatedAt: new Date()
+        }
+      });
+      // create a note (optional)
+      await tx.order.updateMany({
+        where: { id: checkout.orderId },
+        data: { status: 'PENDING' } // keep order pending for manual review
+      });
+      return { note: 'Amount mismatch - flagged for manual review', updated };
+    }
+
+    // Success case
+    if (ResultCode === 0) {
+      // update checkout record
+      const updatedCheckout = await tx.mpesaCheckout.update({
+        where: { id: checkout.id },
+        data: {
+          status: 'SUCCESS',
+          checkoutId: CheckoutRequestID ?? checkout.checkoutId,
+          mpesaReceipt: MpesaReceiptNumber ?? checkout.mpesaReceipt,
+          phone: PhoneNumber ?? checkout.phone,
+          updatedAt: new Date()
+        }
+      });
+
+      // update order status and create payment record
+      const updatedOrder = await tx.order.update({
+        where: { id: checkout.orderId },
+        data: {
+          status: 'PROCESSING', // or COMPLETED depending on your fulfilment flow
+          updatedAt: new Date()
+        }
+      });
+
+      // Optional: create Payment record table if you have one
+      if (tx.payment) {
+        await tx.payment.create({
+          data: {
+            orderId: checkout.orderId,
+            amount: Amount,
+            provider: 'MPESA',
+            providerReference: MpesaReceiptNumber ?? CheckoutRequestID,
+            status: 'SUCCESS'
+          }
+        });
+      }
+
+      // return useful reconciliation data
+      return { checkout: updatedCheckout, order: updatedOrder };
+    } else {
+      // failure case: update checkout to FAILED and leave order pending
+      const updatedCheckout = await tx.mpesaCheckout.update({
+        where: { id: checkout.id },
+        data: {
+          status: 'FAILED',
+          checkoutId: CheckoutRequestID ?? checkout.checkoutId,
+          updatedAt: new Date()
+        }
+      });
+
+      // Optionally update order status
+      await tx.order.updateMany({
+        where: { id: checkout.orderId },
+        data: { status: 'PENDING' } // keep pending for retry/notify
+      });
+
+      return { note: 'Payment failed', checkout: updatedCheckout, resultDesc: ResultDesc };
+    }
+  });
+}// lib/mpesa.js
+
+/**
+ * parseMpesaCallback
+ * Daraja callback payloads can be nested. This helper pulls out the common fields.
+ * Adjust parsing logic if your Daraja environment returns a different shape.
+ */
+export function parseMpesaCallback(body) {
+  // Many Daraja callbacks have structure: { Body: { stkCallback: { ... } } }
+  const stk = body?.Body?.stkCallback ?? body?.Body?.Result ?? body;
+  if (!stk) throw new Error('Invalid mpesa callback shape');
+
+  // For stkCallback structure:
+  if (stk?.stkCallback || stk?.CallbackMetadata) {
+    const payload = stk.stkCallback ?? stk;
+    // extract items
+    const callbackMetadataItems = payload?.CallbackMetadata?.Item ?? payload?.CallbackMetadata?.Items ?? [];
+    const map = {};
+    (callbackMetadataItems || []).forEach((it) => {
+      if (it?.Name && it?.Value !== undefined) map[it.Name] = it.Value;
+    });
+
+    return {
+      CheckoutRequestID: payload.CheckoutRequestID ?? payload.CheckoutRequestID,
+      MerchantRequestID: payload.MerchantRequestID ?? null,
+      ResultCode: payload.ResultCode ?? (payload.Result === 'Success' ? 0 : 1),
+      ResultDesc: payload.ResultDesc ?? payload.Result ?? null,
+      Amount: map.Amount ?? payload.Amount ?? null,
+      MpesaReceiptNumber: map.MpesaReceiptNumber ?? map.ReceiptNumber ?? null,
+      PhoneNumber: map.PhoneNumber ?? map.Phone ?? null,
+      AccountReference: map.AccountReference ?? payload.AccountReference ?? payload.Reference ?? null
+    };
+  }
+
+  // Fallback - attempt to map known top-level keys
+  return {
+    CheckoutRequestID: body.CheckoutRequestID ?? null,
+    MerchantRequestID: body.MerchantRequestID ?? null,
+    ResultCode: body.ResultCode ?? (body.Result === 'Success' ? 0 : 1),
+    ResultDesc: body.ResultDesc ?? null,
+    Amount: body.Amount ?? null,
+    MpesaReceiptNumber: body.MpesaReceiptNumber ?? null,
+    PhoneNumber: body.PhoneNumber ?? null,
+    AccountReference: body.AccountReference ?? null
+  };
+}
+
+/** Basic validation - ensure mandatory fields exist */
+export function isValidMpesaCallback(cb) {
+  if (!cb) return false;
+  // must have either CheckoutRequestID or MerchantRequestID and a ResultCode
+  if (!cb.CheckoutRequestID && !cb.MerchantRequestID) return false;
+  if (typeof cb.ResultCode !== 'number' && typeof cb.ResultCode !== 'string') return false;
+  // AccountReference should ideally be present (we use it to find order)
+  // Accept missing for audit but flag as suspicious
+  return true;
+}npm i -D jest @types/jest node-mocks-http<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
